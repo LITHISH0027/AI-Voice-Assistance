@@ -14,25 +14,38 @@ from __future__ import annotations
 
 import os
 import queue
+import re
 import threading
+from pathlib import Path
 import time
 
 from src.audio.recorder import MicrophoneError, Recorder, available_microphones
 from src.browser.chrome_controller import BrowserError, ChromeController
 from src.commands.answering import AnswerError, answer
 from src.browser.websites import SITES_BY_KEY
+from src.commands.file_request import FileRequest, parse_file_request
 from src.commands.parser import Action, BrowserCommand
 from src.commands.router import Intent, is_yes, route
 from src.diagnostics import log_stage
 from src.llm.client import LLMInvalidResponse, LLMUnavailable
-from src.llm.interpreter import contains_secret, interpret
+from src.llm.interpreter import contains_secret, interpret, rank_candidates
 from src.speech.request_gate import TranscriptionGate
 from src.speech import provider
 from src.speech.provider import transcribe
 from src.speech.stt import TranscriptionError
 from src.speech.tts import SilentSpeaker, build_speaker
 from src.system.applications import APPS_BY_KEY, ApplicationError, launch
-from src.system.file_navigation import FileNavigationError, open_folder, resolve_folder
+from src.system import workspace
+from src.system.editor import open_file
+from src.system.file_finder import Query, search, search_roots
+from src.system.search_roots import Root, approved_roots, assert_openable
+from src.safety.file_guard import FileSafetyError, assert_within
+from src.system.file_navigation import (
+    FileNavigationError,
+    open_folder,
+    open_folder_anywhere,
+    resolve_folder,
+)
 from src.safety.validator import SafetyError, confirm
 
 GREETING = "Hi, I'm Thor. How can I help you?"
@@ -94,12 +107,15 @@ class Thor:
                 self._do_browser(decision.browser)
             elif decision.intent is Intent.APP:
                 self._do_app(decision.app)
+            elif decision.intent is Intent.FILE:
+                self._do_file(decision.file)
             elif decision.intent is Intent.FOLDER:
                 self._do_folder(decision.text)
             elif decision.intent is Intent.QUESTION:
                 self._do_answer(decision.text)
         except (
             BrowserError,
+            FileSafetyError,
             SafetyError,
             ApplicationError,
             FileNavigationError,
@@ -116,6 +132,232 @@ class Thor:
         folder = open_folder(resolve_folder(spoken))
         self.say(f"Opening {folder.name}.")
         print(f"> Opened folder {folder}")
+
+    # --------------------------------------------------------------- files
+
+    def _workspace(self) -> workspace.Workspace | None:
+        """The project to search, asking which one when it cannot be detected."""
+        found = workspace.detect()
+        if found is not None:
+            return found
+        options = workspace.projects()
+        if not options:
+            self.say("I could not work out which project to search.")
+            return None
+        names = ", ".join(p.name for p in options[:6])
+        answer_text = self._ask(
+            f"Which project should I look in? I can see {names}."
+        )
+        return self._project_named(answer_text, options)
+
+    def _project_named(self, answer_text: str, options) -> workspace.Workspace | None:
+        """Match a spoken project name strictly: a vague answer picks nothing.
+
+        A loose match let the single word "one" select whichever project happened
+        to contain that character, which is worse than asking again.
+        """
+        wanted = re.sub(r"[^a-z0-9]", "", (answer_text or "").lower())
+        if len(wanted) < 3:
+            self.say("I did not catch which project. Please say more of its name.")
+            return None
+        flattened = [(option, re.sub(r"[^a-z0-9]", "", option.name.lower())) for option in options]
+        exact = [option for option, flat in flattened if flat == wanted]
+        partial = [option for option, flat in flattened if flat != wanted and wanted in flat]
+        chosen = exact or partial
+        if len(chosen) == 1:
+            return workspace.Workspace(chosen[0], "the project you named")
+        if len(chosen) > 1:
+            self.say("More than one project matches that. Please say the full name.")
+            return None
+        self.say(f"I do not have a project matching '{answer_text}'.")
+        return None
+
+    def _search_budget(self) -> float:
+        try:
+            return max(2.0, float(os.getenv("SEARCH_SECONDS", "") or 25.0))
+        except ValueError:
+            return 25.0
+
+    def _do_file(self, request: FileRequest, confirm_first: bool = False) -> None:
+        if request.current_file:
+            space = self._workspace()
+            if space is not None:
+                self._open_current_file(space)
+            return
+
+        roots = approved_roots()
+        if not roots:
+            self.say("I do not have any folder I am allowed to search.")
+            return
+        thing = "folder" if request.wants_folder else "file"
+        print(f"> Searching {', '.join(r.label for r in roots[:5])}")
+        result = search_roots(
+            request.query, roots, budget_s=self._search_budget(), should_stop=self._stop_run.is_set
+        )
+        if result.unreadable:
+            print(f"> Skipped {len(result.unreadable)} folder(s) I could not read")
+        if result.stopped_early:
+            print("> There was a lot to look through, so I searched as far as I could")
+
+        if not result.matches:
+            # Only now is the user asked, and only for somewhere else to look.
+            self._search_elsewhere(request, thing, result)
+            return
+        print(f"> Looked at {result.scanned} files in {result.where or 'the approved folders'}")
+        self._offer(result, thing, confirm_first)
+
+    def _offer(self, result, thing: str, confirm_first: bool) -> None:
+        chosen = result.best
+        if not result.confident or confirm_first:
+            chosen = self._choose_match(result, thing)
+            if chosen is None:
+                return
+        self._open_match(chosen)
+
+    def _search_elsewhere(self, request: FileRequest, thing: str, result) -> None:
+        """Nothing in the approved folders, so ask where else to look."""
+        where = result.where or "your project, Documents, Downloads or Desktop"
+        self.say(f"I could not find that {thing} in {where}.")
+        answer_text = self._ask("Say another folder to search, or say cancel.")
+        if not answer_text or re.search(r"\b(?:cancel|stop|never\s*mind|no)\b", answer_text, re.IGNORECASE):
+            self.say("All right, I have stopped looking.")
+            return
+        extra = self._folder_named(answer_text)
+        if extra is None:
+            return
+        print(f"> Searching {extra.path}")
+        wider = search_roots(
+            request.query, [extra], budget_s=self._search_budget(), should_stop=self._stop_run.is_set
+        )
+        if not wider.matches:
+            self.say(f"I could not find that {thing} in {extra.path.name} either.")
+            return
+        self._offer(wider, thing, confirm_first=False)
+
+    def _folder_named(self, spoken: str) -> Root | None:
+        """Turn a spoken folder into an approved root, or explain why not."""
+        candidate = Path(spoken.strip().strip('"').rstrip(". "))
+        if not candidate.is_absolute():
+            match = [
+                root for root in approved_roots()
+                if re.sub(r"[^a-z0-9]", "", root.path.name.lower())
+                == re.sub(r"[^a-z0-9]", "", candidate.name.lower())
+            ]
+            if match:
+                return match[0]
+            self.say(f"I do not know a folder called '{spoken}'. Say its full path instead.")
+            return None
+        try:
+            safe = assert_openable(candidate)
+        except FileSafetyError as exc:
+            self.report(str(exc))
+            return None
+        if not safe.is_dir():
+            self.say(f"{safe} is not a folder I can search.")
+            return None
+        return Root(safe, safe.name)
+
+    def _shown(self, path: Path) -> str:
+        """A short, readable path: relative to its approved root where possible."""
+        for root in approved_roots():
+            try:
+                return f"{root.path.name}/{path.relative_to(root.path).as_posix()}"
+            except ValueError:
+                continue
+        return str(path)
+
+    def _open_match(self, match) -> None:
+        safe = assert_openable(match.path)
+        if match.is_dir:
+            open_folder_anywhere(safe)
+            self.say(f"Opening the {safe.name} folder.")
+            print(f"> Opened folder {safe}")
+            return
+        used = open_file(safe)
+        self.say(f"Opening {safe.name} in {used}.")
+        print(f"> Opened {self._shown(safe)} ({match.reason or 'best match'})")
+
+    def _choose_match(self, result, thing: str):
+        """Ask which of several matches was meant. Never guesses silently."""
+        shortlist = result.matches[:4]
+        if len(shortlist) == 1:
+            match = shortlist[0]
+            return match if self._approve(f"Did you mean {self._shown(match.path)}?") else None
+
+        if not result.by_name:
+            # Only for a description, and only to order what Thor already found.
+            picked = rank_candidates(
+                result.matches[0].reason and thing or thing,
+                [self._shown(m.path) for m in shortlist],
+            )
+            if picked is not None:
+                match = shortlist[picked]
+                if self._approve(f"Did you mean {self._shown(match.path)}?"):
+                    return match
+                return None
+
+        self.say(f"I found more than one {thing}. Which one did you mean?")
+        for number, match in enumerate(shortlist, 1):
+            print(f"  {number}. {self._shown(match.path)}  ({match.reason})")
+        reply = self._ask("Say the number, or say cancel.")
+        return self._match_for_reply(reply, shortlist)
+
+    @staticmethod
+    def _match_for_reply(reply: str, shortlist):
+        spoken = (reply or "").strip().lower()
+        if not spoken:
+            return None
+        words = {"one": 1, "first": 1, "two": 2, "second": 2, "three": 3, "third": 3, "four": 4, "fourth": 4}
+        number = None
+        digits = re.search(r"\d+", spoken)
+        if digits:
+            number = int(digits.group())
+        else:
+            for word, value in words.items():
+                if re.search(rf"\b{word}\b", spoken):
+                    number = value
+                    break
+        if number is not None and 1 <= number <= len(shortlist):
+            return shortlist[number - 1]
+        flat = re.sub(r"[^a-z0-9]", "", spoken)
+        if len(flat) >= 3:
+            for match in shortlist:
+                if flat in re.sub(r"[^a-z0-9]", "", str(match.path).lower()):
+                    return match
+        return None
+
+    def _open_current_file(self, space) -> None:
+        recent = workspace.recent_files(space.root, limit=3)
+        if not recent:
+            self.say(
+                "I cannot tell which file you have open. Say the file name instead, "
+                "for example: open local_stt.py."
+            )
+            return
+        shown = recent[0].relative_to(space.root).as_posix()
+        # VS Code's history is not the live editor, so this is always confirmed.
+        if self._approve(f"The most recent file I can see is {shown}. Open that one?"):
+            used = open_file(recent[0])
+            self.say(f"Opening {recent[0].name} in {used}.")
+            print(f"> Opened {shown}")
+
+    def _ask(self, question: str) -> str:
+        """Ask for an answer in words, by voice or typing."""
+        self._drop_queued_input()
+        self.say(question)
+        if self._dual_mode:
+            try:
+                return self._inbox.get(timeout=25).strip()
+            except queue.Empty:
+                return ""
+        if self.voice and self.recorder is not None:
+            self.speaker.wait_until_idle()
+            time.sleep(ECHO_TAIL_S)
+            return (self._listen_once(timeout_s=10.0) or "").strip()
+        try:
+            return input("> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            return ""
 
     def _do_answer(self, question: str) -> None:
         print("> Thinking (local model)...")
@@ -151,6 +393,14 @@ class Thor:
         elif guess.action == "open_browser":
             if self._approve("Did you want me to open Chrome?"):
                 self._do_browser(BrowserCommand(Action.OPEN_BROWSER))
+        elif guess.action == "open_file":
+            self._do_file(
+                FileRequest(Query(filename=guess.target, folder_hint=guess.folder_hint,
+                                  description=guess.description)),
+                confirm_first=True,
+            )
+        elif guess.action == "open_current_file":
+            self._do_file(FileRequest(Query(), current_file=True))
         elif guess.action == "open_folder":
             name = f"the {guess.target} folder" if guess.target else "my project folder"
             if self._approve(f"Did you want me to open {name}?"):

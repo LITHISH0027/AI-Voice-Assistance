@@ -62,6 +62,23 @@ kept in memory and never saved. The model is English only.
 On an i5-10300H, `base.en` int8 took about 1 s per command (about 1.6 s while
 Qwen was generating) and used 170-300 MB of RAM.
 
+### Finding files by voice
+
+Thor searches **one project**, not the whole drive: the folder open in VS Code,
+or `THOR_WORKSPACE` if you set it, and it asks which project when it cannot tell.
+Dependency and build folders (`venv`, `.git`, `__pycache__`, `node_modules`,
+`models`) are skipped.
+
+A file is found by name, by a folder hint, or by what it does — descriptions are
+matched against file names and the first part of each file's text, so "the file
+that handles microphone recording" finds `src/audio/recorder.py`. One clear match
+opens; several matches are listed for you to pick by number; nothing is guessed.
+
+Code files open with `code -r`, which reuses the VS Code window you already have
+rather than starting a second one. **Thor only opens and reads.** Anything that
+would create, change, rename, move, or delete a file is refused outright, and
+`delete local_stt.py` is blocked before any search happens.
+
 ### Comparing speech models on your own voice
 
 Close Thor first, so it does not act on what you say.
@@ -106,6 +123,11 @@ memory). There are no weather, news, market or clock tools. Answers can be wrong
 | `Open the AWS website.` / `Open the AWS console.` | Opens AWS or the console |
 | `Open VS Code.` / `Open Notepad.` / `Open the calculator.` | Launches that app |
 | `Open my project folder.` | Opens `TRUSTED_PROJECTS_DIR` in Explorer |
+| `Open local_stt.py.` | Finds it anywhere in the current project and opens it in VS Code |
+| `Open the local_stt.py file in the speech folder.` | Same, preferring a match under `speech` |
+| `Open the file that handles microphone recording.` | Matches names and each file's own description |
+| `Open the folder where the speech files are stored.` | Opens that folder in Explorer |
+| `Open the file I'm working on.` | Offers the most recent file VS Code recorded, and confirms |
 | `Open the voice assistance folder.` | Opens that subfolder of the trusted root |
 | `Go to Gemini and type: What is machine learning?` | Types it exactly and leaves it unsent |
 | `Enter this prompt in ChatGPT: explain Redis caching.` | Types it and leaves it unsent |

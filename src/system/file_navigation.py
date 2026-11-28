@@ -83,6 +83,15 @@ def assert_inside_trusted_root(path: Path) -> Path:
     return resolved
 
 
+def open_folder_anywhere(path: Path) -> Path:
+    """Reveal a folder that has already been checked against the approved roots."""
+    safe = Path(path).expanduser().resolve()
+    if not safe.is_dir():
+        raise FileNavigationError(f"{safe} is not a folder.")
+    subprocess.Popen(["explorer.exe", str(safe)], close_fds=True)
+    return safe
+
+
 def open_folder(path: Path) -> Path:
     safe = assert_inside_trusted_root(path)
     if not safe.is_dir():

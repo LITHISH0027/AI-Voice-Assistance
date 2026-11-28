@@ -34,7 +34,10 @@ _DESTRUCTIVE_VERB = re.compile(
 
 _FILE_CONTEXT = re.compile(
     r"\b(file|files|folder|folders|director(?:y|ies)|project|projects|"
-    r"everything|data|disk|drive|lithish)\b",
+    r"everything|data|disk|drive|lithish)\b"
+    # A spoken file name is file context too: "delete local_stt.py" names no noun.
+    r"|\b[\w-]+\.(?:py|md|txt|rst|json|ya?ml|toml|ini|cfg|csv|log|sql|sh|ps1|bat|js|ts|tsx|jsx"
+    r"|html|css|scss|xml|env|ipynb|pdf|docx?|xlsx?|pptx?|png|jpe?g|gif|svg|zip)\b",
     re.IGNORECASE,
 )
 
@@ -59,6 +62,32 @@ def mentions_destructive_file_action(text: str) -> bool:
 def protected_root() -> Path:
     configured = os.getenv("TRUSTED_PROJECTS_DIR", "").strip() or DEFAULT_PROTECTED_ROOT
     return Path(configured).expanduser()
+
+
+def assert_within(path, root, action: str = "open") -> Path:
+    """Canonical containment check, used before any path is opened.
+
+    `resolve()` follows symlinks and junctions first, so a link inside the root
+    that points outside it is refused rather than followed.
+    """
+    resolved = Path(path).expanduser().resolve()
+    boundary = Path(root).expanduser().resolve()
+    if resolved != boundary and boundary not in resolved.parents:
+        raise FileSafetyError(f"Refusing to {action} {resolved}: it is outside {boundary}.")
+    return resolved
+
+
+# Opening an existing file is allowed; creating, writing, or replacing one is not.
+WRITE_ACTIONS = ("create", "write", "edit", "overwrite", "save", "append", "rename", "move", "delete")
+
+
+def assert_read_only(action: str) -> None:
+    """Refuse any action that would change a file. There is no override here."""
+    if action.lower() in WRITE_ACTIONS:
+        raise FileSafetyError(
+            f"Refusing to {action} anything: Thor only opens, reads, and lists files. "
+            "Changing a file has to be done by you directly."
+        )
 
 
 def assert_never_destructive(path, action: str) -> None:

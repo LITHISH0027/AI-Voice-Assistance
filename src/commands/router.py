@@ -14,6 +14,7 @@ from src.browser.websites import Site, is_chrome_only
 from src.commands.parser import Action, BrowserCommand
 from src.commands.parser import parse as parse_browser
 from src.commands.parser import prompt_request
+from src.commands.file_request import FileRequest, parse_file_request
 from src.safety.file_guard import SAFETY_MESSAGE, mentions_destructive_file_action
 from src.system.applications import App, find_app
 from src.system.file_navigation import looks_like_folder_request
@@ -54,6 +55,7 @@ _NO = re.compile(r"\b(?:no|nope|nah|cancel|stop|don'?t|do\s+not|negative|wait)\b
 
 class Intent(Enum):
     SLEEP = "sleep"
+    FILE = "file"
     APP = "app"
     FOLDER = "folder"
     BROWSER = "browser"
@@ -71,6 +73,7 @@ class Route:
     sites: tuple[Site, ...] = field(default_factory=tuple)
     apps: tuple[App, ...] = field(default_factory=tuple)
     blocked: bool = False
+    file: FileRequest | None = None
     settled: bool = False  # the clarification is specific; do not ask the model
 
 
@@ -99,6 +102,12 @@ def route(spoken: str, refine_prompts: bool = True) -> Route:
 
     if asking and not commanding:
         return Route(Intent.QUESTION, text=text)
+
+    # A named file or a described one is handled deterministically, before the
+    # app and folder registries, which do not know about files.
+    wanted_file = parse_file_request(text)
+    if wanted_file is not None:
+        return Route(Intent.FILE, text=text, file=wanted_file)
 
     browser = parse_browser(text, refine_prompts=refine_prompts)
     if prompting and browser.action is Action.CLARIFY:

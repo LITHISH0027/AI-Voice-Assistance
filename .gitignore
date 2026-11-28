@@ -1,0 +1,16 @@
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Secrets: never commit. Keep .env.example in sync instead.
+.env
+*.pem
+
+# Assistant's Chrome profile, if pointed inside the repo
+chrome-profile/
+recordings/
+
+# Downloaded speech models
+models/

@@ -1,0 +1,17 @@
+# Speech and core
+openai>=3.60
+faster-whisper==1.2.1
+python-dotenv>=1.2
+sounddevice>=0.5.6
+numpy>=2.0
+scipy>=1.18
+
+# Browser and desktop automation
+playwright>=1.65
+pyperclip>=1.11
+PyAutoGUI>=0.9.54
+pywinauto>=0.6.9
+pywin32>=306; sys_platform == "win32"
+
+# Tests
+pytest>=9.0
